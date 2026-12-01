@@ -25,5 +25,3 @@ training_log*.csv
 training_output*.log
 run_*/
 
-# Training data (download separately)
-shakespeare.txt
