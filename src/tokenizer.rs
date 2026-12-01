@@ -6,69 +6,137 @@
 //! ## How BPE Works
 //!
 //! 1. **Start with byte-level encoding**: 256 base tokens (one per byte value: 0-255)
-//! 2. **Count adjacent pairs**: Find the most common adjacent byte pair in the corpus
+//! 2. **Count adjacent pairs**: Find the most common adjacent token pair in the corpus
 //! 3. **Merge the most frequent pair**: Create a new token representing that pair
 //! 4. **Repeat**: Continue until vocabulary reaches the target size
 //!
-//! ## Example
-//!
-//! Given corpus: "hello hello world"
-//! - Iteration 1: Most common pair = ('l','l') → merge to token 256: "he[256]o he[256]o world"
-//! - Iteration 2: Most common pair = ('h','e') → merge to token 257: "[257][256]o [257][256]o world"
-//! - Iteration 3: Most common pair = ('[257]','[256]') → merge to token 258: "[258]o [258]o world"
-//! - Continue until vocab_size is reached...
-//!
-//! ## Why Tokenization Matters
-//!
-//! Language models never see raw text—they see token IDs. This fundamental
-//! transformation explains many "quirky" behaviors:
-//!
-//! - **Can't reliably count letters**: The model sees tokens like ["run", "ning"],
-//!   not individual characters
-//! - **Sensitive to spacing**: " hello" and "hello" tokenize differently
-//! - **Struggles with rare words**: Uncommon words are broken into unfamiliar pieces
-//! - **Reversal is hard**: Character-level operations are difficult when working with tokens
-//!
 //! ## Implementation Notes
 //!
-//! This implementation includes several optimizations for practical use:
+//! Tokens are represented internally by numeric IDs. Training maintains pair
+//! occurrence sets and a max-heap so that each merge only updates neighboring
+//! pairs instead of rescanning and recounting the entire corpus. Encoding keeps
+//! the original rank-pass semantics, but uses pair position indexes to visit
+//! only matching occurrences instead of scanning the whole text for every rule.
 //!
-//! - **Parallel pair counting**: Uses Rayon to count byte pairs across CPU cores,
-//!   providing 2-3x speedup on multi-core systems
-//! - **Parallel encoding**: Large texts are split into chunks and encoded in parallel
-//! - **Training on samples**: For very large vocabularies (>2000 tokens), training
-//!   uses a subset of the corpus to learn patterns faster
-//! - **Efficient merge application**: Builds new token vectors instead of in-place
-//!   removal, avoiding O(n²) complexity
+//! Encoding intentionally processes the whole input in order. With rank-pass
+//! merge semantics, repetitive text can have token boundaries that depend on the
+//! phase of the entire run, so independent chunks cannot guarantee identical output.
 //!
-//! These optimizations are necessary to make training practical on CPU, but the
-//! underlying algorithm is standard BPE.
+//! The serialized JSON format remains compatible with earlier versions: it stores
+//! the string vocabulary and string merge pairs, while all lookup tables are
+//! rebuilt when a tokenizer is loaded.
 
-use rayon::prelude::*;
+pub mod decode;
+pub mod incremental;
+
+pub use decode::{parse_token, TokenDecoder};
+use incremental::remove_occurrence;
+pub use incremental::{IncrementalBPE, Merge, MergeProgress, Pair, TrainStats};
+
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
 /// A Byte Pair Encoding tokenizer
 ///
-/// The tokenizer maintains a vocabulary of tokens (strings mapped to IDs) and
-/// a sequence of merge rules learned during training. The merges are applied
-/// in order during encoding to convert text into token IDs.
+/// The tokenizer combines a reusable incremental training engine with a cached
+/// byte decoder. Merge rules are applied by rank during encoding.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "TokenizerData", into = "TokenizerData")]
 pub struct BPETokenizer {
-    /// Maps token strings to their integer IDs
-    /// Always starts with 256 base tokens for byte-level encoding
-    vocab: HashMap<String, usize>,
+    engine: IncrementalBPE,
+    decoder: TokenDecoder,
 
-    /// Sequence of merge rules learned during training
-    /// Each merge combines two tokens into a new token
-    /// Applied in order during encoding
-    merges: Vec<(String, String)>,
-
-    /// Unknown token (currently unused, kept for future extensibility)
+    /// Unknown token (currently unused, kept for API/serialization compatibility).
     #[allow(dead_code)]
     unk_token: String,
+}
+
+/// The original, stable JSON representation.
+#[derive(Serialize, Deserialize)]
+struct TokenizerData {
+    vocab: HashMap<String, usize>,
+    merges: Vec<(String, String)>,
+    #[serde(default)]
+    unk_token: String,
+}
+
+impl From<&BPETokenizer> for TokenizerData {
+    fn from(tokenizer: &BPETokenizer) -> Self {
+        Self {
+            vocab: tokenizer.engine.vocab().clone(),
+            merges: tokenizer
+                .engine
+                .merges()
+                .iter()
+                .map(|merge| {
+                    (
+                        tokenizer.engine.id_to_token()[merge.left].clone(),
+                        tokenizer.engine.id_to_token()[merge.right].clone(),
+                    )
+                })
+                .collect(),
+            unk_token: tokenizer.unk_token.clone(),
+        }
+    }
+}
+
+impl From<BPETokenizer> for TokenizerData {
+    fn from(tokenizer: BPETokenizer) -> Self {
+        Self::from(&tokenizer)
+    }
+}
+
+impl From<TokenizerData> for BPETokenizer {
+    fn from(data: TokenizerData) -> Self {
+        let mut id_to_token = vec![String::new(); data.vocab.len()];
+        let mut seen_ids = vec![false; data.vocab.len()];
+        for (token, id) in data.vocab {
+            if id >= id_to_token.len() || seen_ids[id] {
+                // Direct serde conversion cannot return a detailed error. The
+                // normal save/load paths use valid data produced by this type.
+                return Self::new(256);
+            }
+            seen_ids[id] = true;
+            id_to_token[id] = token;
+        }
+
+        let vocab: HashMap<String, usize> = id_to_token
+            .iter()
+            .enumerate()
+            .map(|(id, token)| (token.clone(), id))
+            .collect();
+        let mut merges = Vec::with_capacity(data.merges.len());
+        let mut used_results = vec![false; id_to_token.len()];
+
+        for (left, right) in data.merges {
+            let (Some(&left_id), Some(&right_id)) = (vocab.get(&left), vocab.get(&right)) else {
+                return Self::new(256);
+            };
+            let Some(&result) = vocab.get(&format!("{}{}", left, right)) else {
+                return Self::new(256);
+            };
+            // A merge may only depend on tokens created by earlier rules.
+            if result <= left_id || result <= right_id || used_results[result] {
+                return Self::new(256);
+            }
+            used_results[result] = true;
+            merges.push(Merge {
+                left: left_id,
+                right: right_id,
+                result,
+            });
+        }
+
+        let engine = IncrementalBPE::from_parts(vocab, id_to_token, merges);
+        let decoder = TokenDecoder::from_tokens(engine.id_to_token());
+        Self {
+            engine,
+            decoder,
+            unk_token: data.unk_token,
+        }
+    }
 }
 
 impl BPETokenizer {
@@ -76,82 +144,42 @@ impl BPETokenizer {
     ///
     /// Initializes the tokenizer with 256 base tokens representing each possible
     /// byte value (0-255). These are encoded as hex strings like "<00>", "<01>", etc.
-    ///
-    /// # Arguments
-    ///
-    /// * `_vocab_size` - Target vocabulary size (currently unused in constructor,
-    ///   actual vocab size is determined during training)
-    ///
-    /// # Returns
-    ///
-    /// A new tokenizer with 256 base tokens and no merges
+    /// The target vocabulary size is applied by [`Self::train`].
     pub fn new(_vocab_size: usize) -> Self {
-        let mut vocab = HashMap::new();
-
-        // Initialize with byte-level tokens (256 base tokens)
-        // Each byte value is represented as a hex string: <00>, <01>, ..., <ff>
-        for byte in 0..=255 {
-            vocab.insert(format!("<{:02x}>", byte), vocab.len());
-        }
-
+        let engine = IncrementalBPE::new();
+        let decoder = TokenDecoder::from_tokens(engine.id_to_token());
         Self {
-            vocab,
-            merges: Vec::new(),
+            engine,
+            decoder,
             unk_token: "<unk>".to_string(),
         }
     }
 
     /// Train BPE on a text corpus
     ///
-    /// Learns merge rules by iteratively finding and merging the most frequent
-    /// adjacent token pairs. This builds a vocabulary from the base 256 byte
-    /// tokens up to the target vocabulary size.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - Training corpus (typically several MB of text)
-    /// * `vocab_size` - Target vocabulary size (common values: 512, 1024, 2048, 5000)
-    ///
-    /// # Performance Optimization
-    ///
-    /// For large vocabularies (>2000 tokens), this method trains on a 200KB sample
-    /// of the corpus rather than the full text. This is much faster and still learns
-    /// the most common patterns effectively. The learned merges are then available
-    /// for encoding the full corpus.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// use feste::BPETokenizer;
-    ///
-    /// // Train on a sample text corpus
-    /// let text = "hello world hello rust hello world";
-    /// let mut tokenizer = BPETokenizer::new(300);
-    /// tokenizer.train(&text, 300);
-    ///
-    /// // Verify training worked
-    /// assert!(tokenizer.vocab_size() > 256);
-    /// ```
+    /// Each call starts a fresh tokenizer. For vocabularies above 2256 tokens,
+    /// training uses a UTF-8-safe prefix sample of at most 200KB. Pair counts are
+    /// updated incrementally after each merge rather than recomputed.
     pub fn train(&mut self, text: &str, vocab_size: usize) {
-        // If target vocab size is 256 or less, we're already done
+        *self = Self::new(vocab_size);
         if vocab_size <= 256 {
             return;
         }
+        let num_merges = vocab_size - 256;
 
         println!("Training BPE tokenizer...");
-        println!("  Starting vocab size: {}", self.vocab.len());
+        println!("  Starting vocab size: {}", self.engine.vocab_size());
         println!("  Target vocab size: {}", vocab_size);
         println!("  Corpus size: {} bytes", text.len());
 
-        // Determine number of merges needed
-        let num_merges = vocab_size - 256;
-
-        // Optimization: For large vocab sizes (>2000), train on a smaller subset
-        // 200KB is sufficient to learn common patterns and trains much faster
-        let training_text = if num_merges > 2000 && text.len() > 200_000 {
-            let sample_size = 200_000;
+        const SAMPLE_SIZE: usize = 200_000;
+        let training_text = if num_merges > 2000 && text.len() > SAMPLE_SIZE {
+            let mut sample_size = SAMPLE_SIZE;
+            while !text.is_char_boundary(sample_size) {
+                sample_size -= 1;
+            }
             println!(
-                "  Using {}KB training sample for speed (learns common patterns faster)",
+                "  Using {}KB UTF-8-safe training sample for speed",
                 sample_size / 1000
             );
             &text[..sample_size]
@@ -159,450 +187,214 @@ impl BPETokenizer {
             text
         };
 
-        // Convert training text to byte-level tokens
-        // Each byte becomes a token like "<00>", "<01>", etc.
-        let mut tokens: Vec<String> = training_text
-            .bytes()
-            .map(|b| format!("<{:02x}>", b))
-            .collect();
-
-        // Buffer to avoid repeated allocations (Double Buffer Optimization)
-        let mut new_tokens = Vec::with_capacity(tokens.len());
-
-        // Learn merges iteratively
-        for merge_idx in 0..num_merges {
-            // === PARALLEL PAIR COUNTING ===
-            // This is the performance bottleneck, so we parallelize it
-
-            // Chunk size: At least 50K tokens per chunk, or divide by thread count
-            let chunk_size = 50_000.max(tokens.len() / rayon::current_num_threads().max(1));
-
-            // Count all adjacent pairs in parallel across chunks
-            let pair_counts: HashMap<(String, String), usize> = tokens
-                .par_chunks(chunk_size)
-                .enumerate()
-                .fold(HashMap::new, |mut local_counts, (chunk_idx, chunk)| {
-                    // Count pairs within this chunk
-                    for window in chunk.windows(2) {
-                        let pair = (window[0].clone(), window[1].clone());
-                        *local_counts.entry(pair).or_insert(0) += 1;
-                    }
-
-                    // Handle chunk boundaries: count the pair spanning to next chunk
-                    if chunk_idx * chunk_size + chunk.len() < tokens.len() {
-                        if let Some(last) = chunk.last() {
-                            if let Some(next) = tokens.get(chunk_idx * chunk_size + chunk.len()) {
-                                let pair = (last.clone(), next.clone());
-                                *local_counts.entry(pair).or_insert(0) += 1;
-                            }
-                        }
-                    }
-
-                    local_counts
-                })
-                .reduce(HashMap::new, |mut a, b| {
-                    // Merge pair counts from all chunks
-                    for (pair, count) in b {
-                        *a.entry(pair).or_insert(0) += count;
-                    }
-                    a
-                });
-
-            // If no pairs found, training is complete
-            if pair_counts.is_empty() {
-                break;
-            }
-
-            // === DETERMINISTIC TIE-BREAKING ===
-            // HashMap iteration is random. To guarantee the exact same merges every run,
-            // we sort the pairs.
-            // Primary sort: Count (descending)
-            // Secondary sort: Token strings (lexicographically ascending)
-            let mut pairs: Vec<((String, String), usize)> = pair_counts.into_iter().collect();
-            pairs.sort_by(|a, b| {
-                b.1.cmp(&a.1) // Count descending
-                    .then_with(|| a.0.cmp(&b.0)) // String ascending
+        let mut engine = IncrementalBPE::new();
+        let stats =
+            engine.train_with_progress(training_text.as_bytes(), num_merges, |engine, progress| {
+                if progress.merge_index % 50 == 0 {
+                    println!(
+                        "  Merge {}/{}: ({:?}, {:?}) (count: {}) -> vocab size: {}",
+                        progress.merge_index + 1,
+                        progress.total_merges,
+                        engine.id_to_token()[progress.pair.0],
+                        engine.id_to_token()[progress.pair.1],
+                        progress.count,
+                        progress.vocab_size
+                    );
+                }
             });
+        self.decoder = TokenDecoder::from_tokens(engine.id_to_token());
+        self.engine = engine;
 
-            // The first pair is the winner
-            let (best_pair, count) = pairs[0].clone();
-
-            // Create new token by concatenating the pair
-            let new_token = format!("{}{}", best_pair.0, best_pair.1);
-
-            // Add to vocabulary and record the merge rule
-            self.vocab.insert(new_token.clone(), self.vocab.len());
-            self.merges.push(best_pair.clone());
-
-            // === APPLY MERGE TO CORPUS ===
-            // Rebuild the token list with the new merge applied.
-            // We use the double-buffer strategy here to reuse memory.
-            new_tokens.clear();
-
-            let mut i = 0;
-            while i < tokens.len() {
-                // If we find the pair, replace it with the merged token
-                if i < tokens.len() - 1 && tokens[i] == best_pair.0 && tokens[i + 1] == best_pair.1
-                {
-                    new_tokens.push(new_token.clone());
-                    i += 2; // Skip both tokens in the pair
-                } else {
-                    new_tokens.push(tokens[i].clone());
-                    i += 1;
-                }
-            }
-
-            // Swap the buffers so `tokens` has the updated data for the next loop
-            std::mem::swap(&mut tokens, &mut new_tokens);
-
-            // Progress logging every 50 merges
-            if merge_idx % 50 == 0 {
-                println!(
-                    "  Merge {}/{}: {:?} (count: {}) -> vocab size: {}",
-                    merge_idx + 1,
-                    num_merges,
-                    best_pair,
-                    count,
-                    self.vocab.len()
-                );
-            }
-        }
-
-        println!("Training complete! Final vocab size: {}", self.vocab.len());
-        println!("Learned {} merges\n", self.merges.len());
+        println!(
+            "Training complete! Final vocab size: {}",
+            self.engine.vocab_size()
+        );
+        println!(
+            "Learned {} merges ({} tokens remain)\n",
+            stats.merges_learned, stats.final_tokens
+        );
     }
 
-    /// Convert text to byte-level token strings
+    /// Encode text to token IDs.
     ///
-    /// Internal helper that converts each byte to its hex representation.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - Input text to convert
-    ///
-    /// # Returns
-    ///
-    /// Vector of token strings like ["<68>", "<65>", "<6c>", "<6c>", "<6f>"] for "hello"
-    fn byte_encode(&self, text: &str) -> Vec<String> {
-        text.bytes().map(|b| format!("<{:02x}>", b)).collect()
-    }
-
-    /// Encode text to token IDs
-    ///
-    /// Converts text into a sequence of token IDs by first converting to byte-level
-    /// tokens, then applying learned merge rules in order.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - Input text to encode
-    ///
-    /// # Returns
-    ///
-    /// Vector of token IDs
-    ///
-    /// # Performance Optimization
-    ///
-    /// For large texts (>200KB), this method splits the text into chunks and
-    /// encodes them in parallel, providing significant speedup on multi-core systems.
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// # use feste::BPETokenizer;
-    /// # let mut tokenizer = BPETokenizer::new(256);
-    /// let ids = tokenizer.encode("Hello, world!");
-    /// println!("Token IDs: {:?}", ids);
-    /// ```
+    /// Pair occurrence sets avoid rescanning text for rules that are absent or rare.
+    /// The whole input is processed in order to preserve rank-pass merge semantics.
     pub fn encode(&self, text: &str) -> Vec<usize> {
-        // Threshold for parallel processing
-        const CHUNK_SIZE: usize = 100_000; // bytes per chunk
-
-        if text.len() > CHUNK_SIZE * 2 {
-            // === PARALLEL ENCODING FOR LARGE TEXTS ===
-            // Split text into non-overlapping chunks for parallel encoding
-            //
-            // Note: This means we don't apply merges across chunk boundaries.
-            // This is acceptable because:
-            // 1. Boundaries are rare (every 100KB)
-            // 2. Impact on compression is negligible
-            // 3. Correctness is guaranteed (no duplicate or missing tokens)
-
-            let mut chunks = Vec::new();
-            let mut start = 0;
-
-            while start < text.len() {
-                // Calculate end position
-                let mut end = (start + CHUNK_SIZE).min(text.len());
-
-                // Adjust to character boundary (can't split UTF-8 characters)
-                while end < text.len() && !text.is_char_boundary(end) {
-                    end += 1;
-                }
-
-                chunks.push(&text[start..end]);
-
-                // Move to next chunk
-                start = end;
-            }
-
-            // Encode each chunk in parallel
-            let encoded_chunks: Vec<Vec<usize>> = chunks
-                .par_iter()
-                .map(|chunk| self.encode_sequential(chunk))
-                .collect();
-
-            // Concatenate all encoded chunks
-            let mut result = Vec::new();
-            for chunk in encoded_chunks {
-                result.extend_from_slice(&chunk);
-            }
-            result
-        } else {
-            // Small text: use sequential version (avoids parallel overhead)
-            self.encode_sequential(text)
-        }
+        self.encode_ids(text)
     }
 
-    /// Encode text sequentially (non-parallel version)
-    ///
-    /// Internal method that performs the actual encoding by applying merge rules.
-    ///
-    /// # Arguments
-    ///
-    /// * `text` - Input text to encode
-    ///
-    /// # Returns
-    ///
-    /// Vector of token IDs
-    fn encode_sequential(&self, text: &str) -> Vec<usize> {
-        let mut tokens = self.byte_encode(text);
-        // buffer to avoid repeated allocations
-        let mut new_tokens = Vec::with_capacity(tokens.len());
-
-        for (pair_a, pair_b) in &self.merges {
-            let merged = format!("{}{}", pair_a, pair_b);
-
-            // Fast path: if the pair isn't even in the tokens, skip this merge rule
-            // (Optional: this checks O(N) but saves the copy loop.
-            // Useful if N is large and the pair is rare.)
-
-            new_tokens.clear();
-            let mut i = 0;
-            while i < tokens.len() {
-                if i < tokens.len() - 1 && tokens[i] == *pair_a && tokens[i + 1] == *pair_b {
-                    new_tokens.push(merged.clone());
-                    i += 2;
-                } else {
-                    new_tokens.push(tokens[i].clone());
-                    i += 1;
-                }
-            }
-            // Swap buffers: new_tokens becomes input for next iteration
-            std::mem::swap(&mut tokens, &mut new_tokens);
+    /// Encode in merge-rank passes using numeric token IDs.
+    fn encode_ids(&self, text: &str) -> Vec<usize> {
+        let mut tokens: Vec<usize> = text.bytes().map(|byte| byte as usize).collect();
+        let len = tokens.len();
+        if len == 0 || self.engine.merges().is_empty() {
+            return tokens;
         }
 
-        tokens
-            .iter()
-            .map(|token| *self.vocab.get(token).unwrap_or(&0))
-            .collect()
+        let mut previous: Vec<isize> = (0..len).map(|i| i as isize - 1).collect();
+        let mut next: Vec<isize> = (0..len)
+            .map(|i| if i + 1 < len { (i + 1) as isize } else { -1 })
+            .collect();
+        let mut occurrences: HashMap<Pair, BTreeSet<usize>> = HashMap::new();
+        for position in 0..len.saturating_sub(1) {
+            occurrences
+                .entry((tokens[position], tokens[position + 1]))
+                .or_default()
+                .insert(position);
+        }
+
+        // Preserve the original encoder's behavior: each rank is applied once,
+        // in ascending order. Earlier-rank pairs created by a later merge are
+        // intentionally not revisited during this call.
+        for merge in self.engine.merges() {
+            let Some(positions) = occurrences.remove(&merge.pair()) else {
+                continue;
+            };
+            for position in positions {
+                if tokens[position] != merge.left {
+                    continue;
+                }
+                let right = next[position];
+                if right < 0 || tokens[right as usize] != merge.right {
+                    continue;
+                }
+                let right = right as usize;
+                let left = previous[position];
+                let after = next[right];
+                if left >= 0 {
+                    remove_occurrence(
+                        &mut occurrences,
+                        (tokens[left as usize], merge.left),
+                        left as usize,
+                    );
+                }
+                if after >= 0 {
+                    remove_occurrence(
+                        &mut occurrences,
+                        (merge.right, tokens[after as usize]),
+                        right,
+                    );
+                }
+
+                tokens[position] = merge.result;
+                next[position] = after;
+                previous[right] = -2;
+                next[right] = -2;
+                if after >= 0 {
+                    previous[after as usize] = position as isize;
+                }
+                if left >= 0 {
+                    occurrences
+                        .entry((tokens[left as usize], merge.result))
+                        .or_default()
+                        .insert(left as usize);
+                }
+                if after >= 0 {
+                    occurrences
+                        .entry((merge.result, tokens[after as usize]))
+                        .or_default()
+                        .insert(position);
+                }
+            }
+        }
+
+        let mut ids = Vec::new();
+        let mut position = 0isize;
+        while position >= 0 {
+            let index = position as usize;
+            ids.push(tokens[index]);
+            position = next[index];
+        }
+        ids
     }
 
-    /// Decode token IDs back to text
-    ///
-    /// Converts a sequence of token IDs back into the original text by looking up
-    /// each ID in the vocabulary and parsing the hex-encoded bytes.
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - Token IDs to decode
-    ///
-    /// # Returns
-    ///
-    /// Decoded text string
-    ///
-    /// # Example
-    ///
-    /// ```rust
-    /// # use feste::BPETokenizer;
-    /// # let tokenizer = BPETokenizer::new(256);
-    /// # let ids = tokenizer.encode("Hello!");
-    /// let text = tokenizer.decode(&ids);
-    /// assert_eq!(text, "Hello!");
-    /// ```
+    /// Decode token IDs back to text using cached ID-to-token lookups.
     pub fn decode(&self, ids: &[usize]) -> String {
-        // Create reverse vocabulary map (ID -> token string)
-        let id_to_token: HashMap<usize, String> = self
-            .vocab
-            .iter()
-            .map(|(token, id)| (*id, token.clone()))
-            .collect();
-
-        // Convert IDs back to token strings
-        let tokens: Vec<String> = ids
-            .iter()
-            .filter_map(|id| id_to_token.get(id).cloned())
-            .collect();
-
-        // Join all tokens and decode using the shared hex-parsing logic
-        let merged = tokens.join("");
-        self.decode_token(&merged)
+        self.decoder.decode(ids)
     }
 
-    /// Get the vocabulary size
-    ///
-    /// # Returns
-    ///
-    /// Number of tokens in the vocabulary (256 + number of merges)
+    /// Get the vocabulary size.
     pub fn vocab_size(&self) -> usize {
-        self.vocab.len()
+        self.engine.vocab_size()
     }
 
-    /// Save tokenizer to a JSON file
-    ///
-    /// Serializes the tokenizer (vocabulary and merge rules) to a JSON file
-    /// for later loading.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to save the tokenizer
-    ///
-    /// # Returns
-    ///
-    /// Result indicating success or error
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// # use feste::BPETokenizer;
-    /// # let tokenizer = BPETokenizer::new(256);
-    /// tokenizer.save("tokenizer.json").expect("Failed to save");
-    /// ```
+    /// Save tokenizer to a JSON file.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> Result<(), Box<dyn std::error::Error>> {
         let json = serde_json::to_string_pretty(self)?;
         fs::write(path, json)?;
         Ok(())
     }
 
-    /// Load tokenizer from a JSON file
-    ///
-    /// Deserializes a previously saved tokenizer from a JSON file.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - Path to the tokenizer file
-    ///
-    /// # Returns
-    ///
-    /// Result containing the loaded tokenizer or an error
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// use feste::BPETokenizer;
-    ///
-    /// let tokenizer = BPETokenizer::load("tokenizer.json")
-    ///     .expect("Failed to load tokenizer");
-    /// ```
+    /// Load tokenizer from a JSON file.
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, Box<dyn std::error::Error>> {
         let json = fs::read_to_string(path)?;
         let tokenizer: BPETokenizer = serde_json::from_str(&json)?;
         Ok(tokenizer)
     }
 
-    /// Get statistics about the tokenizer
-    ///
-    /// # Returns
-    ///
-    /// TokenizerStats struct with vocabulary information
+    /// Get statistics about the tokenizer.
     pub fn stats(&self) -> TokenizerStats {
         TokenizerStats {
-            vocab_size: self.vocab.len(),
-            num_merges: self.merges.len(),
+            vocab_size: self.engine.vocab_size(),
+            num_merges: self.engine.merges().len(),
             base_tokens: 256,
         }
     }
 
-    /// Analyze vocabulary and display insights
-    ///
-    /// Prints detailed information about the tokenizer's vocabulary, including:
-    /// - Token composition (base vs. learned)
-    /// - Sample of learned tokens
-    /// - Compression analysis on sample text
-    /// - Example tokenizations
-    ///
-    /// This is useful for understanding what the tokenizer has learned.
-    ///
-    /// # Arguments
-    ///
-    /// * `sample_text` - Text to use for compression analysis and examples
+    /// Analyze vocabulary and display insights.
     pub fn analyze_vocabulary(&self, sample_text: &str) {
         println!("\n=== Vocabulary Analysis ===\n");
 
-        // Find human-readable tokens (merged tokens, not just base bytes)
         let mut readable_tokens: Vec<(String, usize)> = self
-            .vocab
+            .engine
+            .vocab()
             .iter()
             .filter(|(token, _)| !token.starts_with('<') || token.len() > 4)
             .map(|(token, id)| (token.clone(), *id))
             .collect();
-
-        // Sort by token ID (roughly reflects merge order during training)
         readable_tokens.sort_by_key(|(_, id)| *id);
 
-        // Display token type breakdown
-        let base_tokens = 256;
-        let merged_tokens = self.vocab.len() - base_tokens;
         println!("Token Composition:");
-        println!("  Base tokens (bytes): {}", base_tokens);
-        println!("  Learned merges: {}", merged_tokens);
-        println!("  Total vocabulary: {}\n", self.vocab.len());
+        println!("  Base tokens (bytes): 256");
+        println!("  Learned merges: {}", self.engine.merges().len());
+        println!("  Total vocabulary: {}\n", self.engine.vocab_size());
 
-        // Show sample of learned tokens
         println!("Sample of Learned Tokens (first 30):");
-        let display_count = 30.min(readable_tokens.len());
-        for (token, id) in readable_tokens.iter().take(display_count) {
-            // Try to decode token for display
-            let decoded = self.decode_token(token);
+        for (token, id) in readable_tokens.iter().take(30) {
+            let decoded = TokenDecoder::decode_token(token);
             if decoded.len() <= 20 && !decoded.is_empty() {
                 println!("  [{}] \"{}\"", id, decoded);
             }
         }
 
-        // Analyze compression on sample text
         if !sample_text.is_empty() {
-            println!("\nCompression Analysis (on sample):");
             let sample_chars: String = sample_text.chars().take(10000).collect();
             let tokens = self.encode(&sample_chars);
-            let char_count = sample_chars.len();
+            let char_count = sample_chars.chars().count();
             let token_count = tokens.len();
-            let compression_ratio = char_count as f32 / token_count as f32;
-
+            println!("\nCompression Analysis (on sample):");
             println!("  Sample size: {} characters", char_count);
             println!("  Token count: {} tokens", token_count);
-            println!("  Compression ratio: {:.2}x", compression_ratio);
-            println!("  Avg chars per token: {:.1}", compression_ratio);
+            if token_count > 0 {
+                let compression_ratio = char_count as f64 / token_count as f64;
+                println!("  Compression ratio: {:.2}x", compression_ratio);
+                println!("  Avg chars per token: {:.1}", compression_ratio);
+            }
         }
 
-        // Show example tokenizations
         println!("\nExample Tokenizations:");
-        let examples = vec![
+        for example in [
             "To be, or not to be",
             "Romeo and Juliet",
             "Wherefore art thou",
             "The quality of mercy",
-        ];
-
-        for example in examples {
+        ] {
             let tokens = self.encode(example);
             let token_strs: Vec<String> = tokens
                 .iter()
                 .map(|&id| {
-                    // Find token string for this ID
-                    self.vocab
-                        .iter()
-                        .find(|(_, v)| **v == id)
-                        .map(|(k, _)| self.decode_token(k))
-                        .unwrap_or_else(|| "?".to_string())
+                    String::from_utf8_lossy(self.decoder.token_bytes(id).unwrap_or_default())
+                        .into_owned()
                 })
                 .collect();
             println!(
@@ -612,217 +404,390 @@ impl BPETokenizer {
                 token_strs.join("|")
             );
         }
-
         println!("\n{}\n", "=".repeat(60));
     }
 
-    /// Helper to decode hex-encoded token strings back to readable text
-    ///
-    /// Parses a string containing hex-encoded bytes like "<68><65><6c><6c><6f>"
-    /// and converts them back to UTF-8 text. This method handles both single tokens
-    /// and concatenated sequences of tokens.
-    ///
-    /// # Arguments
-    ///
-    /// * `token` - Token string (or concatenated tokens) to decode
-    ///
-    /// # Returns
-    ///
-    /// Decoded string representation
+    /// Parse a concatenation of hexadecimal token strings into bytes.
+    #[cfg(test)]
     fn decode_token(&self, token: &str) -> String {
-        // Parse hex-encoded bytes back to UTF-8 text
-        let mut bytes = Vec::new();
-        let mut chars = token.chars().peekable();
-
-        while let Some(ch) = chars.next() {
-            if ch == '<' {
-                // Parse hex byte: <XX> -> byte value
-                let mut hex_str = String::new();
-                while let Some(&next_ch) = chars.peek() {
-                    if next_ch == '>' {
-                        chars.next(); // consume '>'
-                        break;
-                    }
-                    hex_str.push(chars.next().unwrap());
-                }
-
-                // Convert hex string to byte and collect
-                if let Ok(byte) = u8::from_str_radix(&hex_str, 16) {
-                    bytes.push(byte);
-                }
-            }
-            // Ignore any non-hex characters (shouldn't be any in valid tokens)
-        }
-
-        // Convert collected bytes to UTF-8 string
-        String::from_utf8_lossy(&bytes).to_string()
+        TokenDecoder::decode_token(token)
     }
 }
 
-/// Statistics about a tokenizer's vocabulary
+/// Statistics about a tokenizer's vocabulary.
 #[derive(Debug)]
 pub struct TokenizerStats {
-    /// Total vocabulary size (base tokens + learned merges)
+    /// Total vocabulary size (256 + number of merges).
     pub vocab_size: usize,
-    /// Number of merge rules learned
+    /// Number of merge rules learned.
     pub num_merges: usize,
-    /// Number of base tokens (always 256 for byte-level BPE)
+    /// Number of base tokens (always 256 for byte-level BPE).
     pub base_tokens: usize,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn naive_train(
+        text: &str,
+        vocab_size: usize,
+    ) -> (HashMap<String, usize>, Vec<(String, String)>) {
+        let mut vocab: HashMap<String, usize> = (0u8..=255)
+            .map(|byte| (format!("<{:02x}>", byte), byte as usize))
+            .collect();
+        let mut tokens: Vec<String> = text.bytes().map(|byte| format!("<{:02x}>", byte)).collect();
+        let mut merges = Vec::new();
+        for _ in 256..vocab_size {
+            let mut counts = HashMap::new();
+            for window in tokens.windows(2) {
+                *counts
+                    .entry((window[0].clone(), window[1].clone()))
+                    .or_insert(0) += 1;
+            }
+            let Some(((left, right), _)) = counts
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            else {
+                break;
+            };
+            let merged = format!("{}{}", left, right);
+            vocab.insert(merged.clone(), vocab.len());
+            merges.push((left.clone(), right.clone()));
+            let mut output = Vec::with_capacity(tokens.len());
+            let mut index = 0;
+            while index < tokens.len() {
+                if index + 1 < tokens.len() && tokens[index] == left && tokens[index + 1] == right {
+                    output.push(merged.clone());
+                    index += 2;
+                } else {
+                    output.push(tokens[index].clone());
+                    index += 1;
+                }
+            }
+            tokens = output;
+        }
+        (vocab, merges)
+    }
+
+    fn naive_encode(
+        vocab: &HashMap<String, usize>,
+        merges: &[(String, String)],
+        text: &str,
+    ) -> Vec<usize> {
+        let mut tokens: Vec<String> = text.bytes().map(|byte| format!("<{:02x}>", byte)).collect();
+        for (left, right) in merges {
+            let merged = format!("{}{}", left, right);
+            let mut output = Vec::with_capacity(tokens.len());
+            let mut index = 0;
+            while index < tokens.len() {
+                if index + 1 < tokens.len() && &tokens[index] == left && &tokens[index + 1] == right
+                {
+                    output.push(merged.clone());
+                    index += 2;
+                } else {
+                    output.push(tokens[index].clone());
+                    index += 1;
+                }
+            }
+            tokens = output;
+        }
+        tokens.iter().map(|token| vocab[token]).collect()
+    }
 
     #[test]
     fn test_decode_token_single_byte() {
-        let tokenizer = BPETokenizer::new(256);
-
-        // Single byte token: 'h' = 0x68
-        let result = tokenizer.decode_token("<68>");
-        assert_eq!(result, "h");
+        assert_eq!(BPETokenizer::new(256).decode_token("<68>"), "h");
     }
 
     #[test]
     fn test_decode_token_multiple_bytes() {
-        let tokenizer = BPETokenizer::new(256);
-
-        // Multiple bytes: "hello"
-        let result = tokenizer.decode_token("<68><65><6c><6c><6f>");
-        assert_eq!(result, "hello");
+        assert_eq!(
+            BPETokenizer::new(256).decode_token("<68><65><6c><6c><6f>"),
+            "hello"
+        );
     }
 
     #[test]
     fn test_decode_token_with_space() {
-        let tokenizer = BPETokenizer::new(256);
-
-        // "hi " (with space, 0x20)
-        let result = tokenizer.decode_token("<68><69><20>");
-        assert_eq!(result, "hi ");
+        assert_eq!(BPETokenizer::new(256).decode_token("<68><69><20>"), "hi ");
     }
 
     #[test]
     fn test_decode_token_utf8_multibyte() {
-        let tokenizer = BPETokenizer::new(256);
-
-        // "é" in UTF-8 is [0xc3, 0xa9]
-        let result = tokenizer.decode_token("<c3><a9>");
-        assert_eq!(result, "é");
+        assert_eq!(BPETokenizer::new(256).decode_token("<c3><a9>"), "é");
     }
 
     #[test]
     fn test_decode_token_empty() {
-        let tokenizer = BPETokenizer::new(256);
-
-        let result = tokenizer.decode_token("");
-        assert_eq!(result, "");
+        assert_eq!(BPETokenizer::new(256).decode_token(""), "");
     }
 
     #[test]
     fn test_decode_basic() {
         let tokenizer = BPETokenizer::new(256);
-
-        // Create a simple test: encode "hello" as individual bytes
-        let text = "hello";
-        let ids = tokenizer.encode(text);
-        let decoded = tokenizer.decode(&ids);
-
-        assert_eq!(decoded, text);
+        assert_eq!(tokenizer.decode(&tokenizer.encode("hello")), "hello");
     }
 
     #[test]
     fn test_encode_decode_roundtrip() {
         let tokenizer = BPETokenizer::new(256);
-
-        let test_cases = vec![
+        for text in [
             "hello",
             "Hello, world!",
             "To be, or not to be",
             "123 456 789",
             "special chars: !@#$%^&*()",
             "newline\nand\ttab",
-            "UTF-8: café, naïve, 日本語",
-        ];
-
-        for text in test_cases {
-            let encoded = tokenizer.encode(text);
-            let decoded = tokenizer.decode(&encoded);
-            assert_eq!(decoded, text, "Failed roundtrip for: {}", text);
+            "UTF-8: café, naïve, 日本語 😀",
+        ] {
+            assert_eq!(tokenizer.decode(&tokenizer.encode(text)), text);
         }
     }
 
     #[test]
     fn test_encode_decode_with_merges() {
-        // Create tokenizer and train it
         let mut tokenizer = BPETokenizer::new(300);
-        let training_text = "hello hello world world hello";
-        tokenizer.train(training_text, 300);
-
-        // Test that encode/decode still works after training
-        let test_text = "hello world";
-        let encoded = tokenizer.encode(test_text);
-        let decoded = tokenizer.decode(&encoded);
-
-        assert_eq!(decoded, test_text);
-    }
-
-    #[test]
-    fn test_decode_token_consistency_with_decode() {
-        let tokenizer = BPETokenizer::new(256);
-
-        // Test that decode_token produces same result as decode for single token
-        let token_str = "<68><65><6c><6c><6f>"; // "hello"
-
-        // Direct decode_token
-        let direct_result = tokenizer.decode_token(token_str);
-
-        // Simulate what decode does: parse the token string as if it came from vocab
-        let simulated_result = tokenizer.decode_token(token_str);
-
-        assert_eq!(direct_result, simulated_result);
-        assert_eq!(direct_result, "hello");
+        tokenizer.train("hello hello world world hello", 300);
+        assert_eq!(
+            tokenizer.decode(&tokenizer.encode("hello world")),
+            "hello world"
+        );
     }
 
     #[test]
     fn test_decode_token_concatenated() {
-        let tokenizer = BPETokenizer::new(256);
-
-        // Multiple tokens concatenated (what decode does before calling decode_token)
-        let concatenated = "<68><65><6c><6c><6f><20><77><6f><72><6c><64>";
-        let result = tokenizer.decode_token(concatenated);
-
-        assert_eq!(result, "hello world");
+        assert_eq!(
+            BPETokenizer::new(256).decode_token("<68><65><6c><6c><6f><20><77><6f><72><6c><64>"),
+            "hello world"
+        );
     }
 
     #[test]
     fn test_vocab_size() {
         let tokenizer = BPETokenizer::new(256);
         assert_eq!(tokenizer.vocab_size(), 256);
-
-        let mut tokenizer2 = BPETokenizer::new(512);
-        tokenizer2.train("hello hello world", 512);
-        // Note: actual vocab size depends on how many unique pairs exist in the corpus
-        // Small corpus won't reach target vocab size, so just verify it increased
-        assert!(tokenizer2.vocab_size() > 256);
-        assert!(tokenizer2.vocab_size() <= 512);
+        let mut tokenizer = BPETokenizer::new(512);
+        tokenizer.train("hello hello world", 512);
+        assert!(tokenizer.vocab_size() > 256);
+        assert!(tokenizer.vocab_size() <= 512);
+        assert_eq!(
+            tokenizer.engine.merges().len(),
+            tokenizer.vocab_size() - 256
+        );
     }
 
     #[test]
     fn test_base_vocab_coverage() {
         let tokenizer = BPETokenizer::new(256);
-
-        // All byte values should be encodable
-        for byte in 0u8..=255u8 {
-            let text = String::from_utf8(vec![byte]).unwrap_or_else(|_| {
-                // For invalid UTF-8, create string from bytes using from_utf8_lossy
-                String::from_utf8_lossy(&[byte]).to_string()
-            });
-
-            let encoded = tokenizer.encode(&text);
-            let decoded = tokenizer.decode(&encoded);
-
-            // Should roundtrip correctly
-            assert_eq!(decoded, text);
+        for byte in 0u8..=255 {
+            let text = String::from_utf8(vec![byte])
+                .unwrap_or_else(|_| String::from_utf8_lossy(&[byte]).into_owned());
+            assert_eq!(tokenizer.decode(&tokenizer.encode(&text)), text);
         }
+    }
+
+    #[test]
+    fn test_training_sample_is_utf8_safe() {
+        let mut tokenizer = BPETokenizer::new(2300);
+        let text = format!("{}é{}", "a".repeat(199_999), "b".repeat(100));
+        tokenizer.train(&text, 2300);
+        assert_eq!(tokenizer.decode(&tokenizer.encode(&text)), text);
+    }
+
+    #[test]
+    fn test_retraining_resets_vocabulary_and_merges() {
+        let mut tokenizer = BPETokenizer::new(400);
+        tokenizer.train(&"hello hello world ".repeat(100), 400);
+        tokenizer.train("xyz xyz xyz", 300);
+        let mut fresh = BPETokenizer::new(300);
+        fresh.train("xyz xyz xyz", 300);
+        assert_eq!(tokenizer.engine.vocab(), fresh.engine.vocab());
+        assert_eq!(tokenizer.engine.merges(), fresh.engine.merges());
+        assert!(tokenizer.vocab_size() <= 300);
+        assert_eq!(
+            tokenizer.engine.merges().len(),
+            tokenizer.vocab_size() - 256
+        );
+    }
+
+    #[test]
+    fn test_incremental_training_matches_naive_reference() {
+        let cases = [
+            "aaaaa aaaaa ababab",
+            "hello hello world world hello",
+            "abracadabra abracadabra mississippi",
+            "日本語 café café 日本語 😀😀",
+            &"the quick brown fox jumps over the lazy dog ".repeat(20),
+        ];
+        for text in cases {
+            let (expected_vocab, expected_merges) = naive_train(text, 340);
+            let mut tokenizer = BPETokenizer::new(340);
+            tokenizer.train(text, 340);
+            assert_eq!(
+                tokenizer.engine.vocab(),
+                &expected_vocab,
+                "vocabulary mismatch for {text:?}"
+            );
+            let actual_merges: Vec<(String, String)> = tokenizer
+                .engine
+                .merges()
+                .iter()
+                .map(|merge| {
+                    (
+                        tokenizer.engine.id_to_token()[merge.left].clone(),
+                        tokenizer.engine.id_to_token()[merge.right].clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                actual_merges, expected_merges,
+                "merge mismatch for {text:?}"
+            );
+            for sample in [text, "a", "ababa", " unseen 日本語 😀"] {
+                assert_eq!(
+                    tokenizer.encode(sample),
+                    naive_encode(&expected_vocab, &expected_merges, sample),
+                    "encoding mismatch for {sample:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_indexed_encoder_matches_naive_on_long_runs() {
+        let pattern = "hello world café 日本語 😀\n";
+        let mut tokenizer = BPETokenizer::new(512);
+        tokenizer.train(&pattern.repeat(1000), 512);
+        let merges: Vec<(String, String)> = tokenizer
+            .engine
+            .merges()
+            .iter()
+            .map(|merge| {
+                (
+                    tokenizer.engine.id_to_token()[merge.left].clone(),
+                    tokenizer.engine.id_to_token()[merge.right].clone(),
+                )
+            })
+            .collect();
+        for text in [
+            "a".repeat(1000),
+            "b".repeat(1000),
+            "b".repeat(100_000),
+            format!("{}😀{}", "a".repeat(1000), "b".repeat(1000)),
+            format!("{}😀{}", "a".repeat(100_000), "b".repeat(100_000)),
+        ] {
+            assert_eq!(
+                tokenizer.encode(&text),
+                naive_encode(tokenizer.engine.vocab(), &merges, &text)
+            );
+            assert_eq!(tokenizer.decode(&tokenizer.encode(&text)), text);
+        }
+    }
+
+    #[test]
+    fn test_large_input_roundtrip_across_former_chunk_boundaries() {
+        let pattern = "hello world café 日本語 😀\n";
+        let mut tokenizer = BPETokenizer::new(512);
+        tokenizer.train(&pattern.repeat(1000), 512);
+        let repetitive_text = pattern.repeat(20_000);
+        let boundary_text = format!("{}😀{}", "a".repeat(99_999), "b".repeat(200_000));
+        for text in [repetitive_text, boundary_text] {
+            assert!(text.len() > 200_000);
+            let ids = tokenizer.encode(&text);
+            assert_eq!(tokenizer.decode(&ids), text);
+        }
+    }
+
+    #[test]
+    fn test_json_roundtrip_and_legacy_format() {
+        let mut tokenizer = BPETokenizer::new(300);
+        tokenizer.train("hi hi hello", 300);
+        let value = serde_json::to_value(&tokenizer).unwrap();
+        assert!(value.get("id_to_token").is_none());
+        assert!(value.get("merge_ranks").is_none());
+        let loaded: BPETokenizer = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.engine.vocab(), tokenizer.engine.vocab());
+        assert_eq!(loaded.engine.merges(), tokenizer.engine.merges());
+        assert_eq!(loaded.encode("hi hi"), tokenizer.encode("hi hi"));
+
+        // A minimal handcrafted legacy file, independent of the new writer.
+        let mut legacy_vocab = serde_json::Map::new();
+        for byte in 0u8..=255 {
+            legacy_vocab.insert(format!("<{:02x}>", byte), serde_json::json!(byte));
+        }
+        legacy_vocab.insert("<68><69>".to_string(), serde_json::json!(256));
+        let legacy = serde_json::json!({
+            "vocab": legacy_vocab,
+            "merges": [["<68>", "<69>"]],
+            "unk_token": "<unk>"
+        });
+        let loaded: BPETokenizer = serde_json::from_value(legacy).unwrap();
+        assert_eq!(loaded.encode("hi"), vec![256]);
+        assert_eq!(loaded.decode(&[256]), "hi");
+        assert_eq!(loaded.engine.id_to_token()[256], "<68><69>");
+    }
+
+    #[test]
+    #[ignore = "manual release-mode performance check"]
+    fn benchmark_tokenizer() {
+        let words = [
+            "The",
+            "quick",
+            "brown",
+            "fox",
+            "jumps",
+            "over",
+            "lazy",
+            "dog",
+            "language",
+            "model",
+            "token",
+            "train",
+            "rust",
+            "memory",
+            "system",
+            "data",
+            "hello",
+            "world",
+            "café",
+            "日本語",
+            "😀",
+            "computer",
+            "science",
+            "learning",
+            "pattern",
+            "text",
+        ];
+        let mut state = 0x1234_5678u64;
+        let mut text = String::with_capacity(2_640_000);
+        for _ in 0..40_000 {
+            for _ in 0..12 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                text.push_str(words[(state as usize) % words.len()]);
+                text.push(' ');
+            }
+            text.push('\n');
+        }
+        let mut tokenizer = BPETokenizer::new(1024);
+        let start = Instant::now();
+        tokenizer.train(&text, 1024);
+        let training = start.elapsed();
+
+        let start = Instant::now();
+        let ids = tokenizer.encode(&text);
+        let encoding = start.elapsed();
+        assert_eq!(tokenizer.decode(&ids), text);
+        println!(
+            "benchmark: {} bytes, {} merges, train={:?}, encode={:?}, {} tokens",
+            text.len(),
+            tokenizer.engine.merges().len(),
+            training,
+            encoding,
+            ids.len()
+        );
     }
 }

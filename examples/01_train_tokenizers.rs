@@ -205,7 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nAll tokenizers saved to: {}/", run_dir);
     println!(
         "\nTo use a tokenizer in your code:\n  \
-         let tokenizer = BPETokenizer::load(\"{}tokenizer_1024.json\")?;",
+         let tokenizer = BPETokenizer::load(\"{}/tokenizer_1024.json\")?;",
         run_dir
     );
     println!();

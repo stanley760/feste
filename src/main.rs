@@ -1,10 +1,10 @@
 use feste::BPETokenizer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let tokenizer = BPETokenizer::load("tokenizer_runs/run_1796092032/tokenizer_1024.json")?;
+    let tokenizer = BPETokenizer::load("tokenizer_runs/run_1796112972/tokenizer_256.json")?;
 
     // "提问"：把问题转成 token ID（这就是将来喂给模型的输入）
-    let question = "SolidGoldMagikarp";
+    let question = "hello world!";
     let ids: Vec<usize> = tokenizer.encode(question);
     println!("Token IDs: {:?}", ids);
     println!("Token 数量: {}", ids.len());
