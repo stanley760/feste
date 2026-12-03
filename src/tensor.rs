@@ -859,3 +859,16 @@ impl Tensor {
         Tensor::new(data, vec![len])
     }
 }
+
+#[cfg(test)]
+mod tests {
+
+    use super::*;
+
+    #[test]
+    pub fn test_softmax() {
+        let tensor = Tensor::new(vec![1.0, 2.0, 3.0], vec![1, 3]);
+        let result = tensor.softmax(-1);
+        println!("{:?}", result)
+    }
+}

@@ -142,16 +142,20 @@ impl IncrementalBPE {
         F: FnMut(&Self, MergeProgress),
     {
         *self = Self::new();
+        // 1. get the tokens as a vector of u8s
         let mut tokens: Vec<usize> = bytes.iter().map(|&byte| byte as usize).collect();
+        // 2. transform the tokens into a vector of vectors of u8s
         let token_bytes: Rc<RefCell<Vec<Vec<u8>>>> =
             Rc::new(RefCell::new((0u8..=255).map(|byte| vec![byte]).collect()));
-        let len = tokens.len();
+        let len: usize = tokens.len();
+        // 3. initialize the previous and next vectors
         let mut previous: Vec<isize> = (0..len).map(|i| i as isize - 1).collect();
         let mut next: Vec<isize> = (0..len)
             .map(|i| if i + 1 < len { (i + 1) as isize } else { -1 })
             .collect();
+        // record the number of tokens after merging
         let mut final_tokens = len;
-
+        // 4. build a hashmap of pairs to their occurrences
         let mut occurrences: HashMap<Pair, BTreeSet<usize>> = HashMap::new();
         for position in 0..len.saturating_sub(1) {
             occurrences
@@ -159,6 +163,7 @@ impl IncrementalBPE {
                 .or_default()
                 .insert(position);
         }
+        // 5. build a max-heap of pairs by occurrence count (the length of BTreeSet)
         let mut heap = PairHeap::new(Rc::clone(&token_bytes));
         for (&pair, positions) in &occurrences {
             heap.push(HeapEntry {
@@ -166,9 +171,9 @@ impl IncrementalBPE {
                 count: positions.len(),
             });
         }
-
+        // 6. the loop of merging pairs
         'training: for merge_index in 0..num_merges {
-            // Heap entries are updated lazily; discard stale counts.
+            // 7. Heap entries are updated lazily; discard stale counts.
             let best = loop {
                 let Some(entry) = heap.pop() else {
                     break 'training;
@@ -178,9 +183,10 @@ impl IncrementalBPE {
                 }
             };
 
-            // Remove the selected pair before mutating the linked list. Remaining
+            // 8. Remove the selected pair before mutating the linked list. Remaining
             // positions are checked lazily because overlapping occurrences vanish.
             let positions = occurrences.remove(&best.pair).unwrap();
+            // 9. create a new token by concatenating the two tokens
             let (left_token, right_token) = best.pair;
             let result = self.vocab.len();
             let merged_token = format!(
@@ -189,6 +195,7 @@ impl IncrementalBPE {
             );
             self.vocab.insert(merged_token.clone(), result);
             self.id_to_token.push(merged_token);
+            // 10. add the new token to the token bytes
             let merged_bytes = {
                 let bytes = token_bytes.borrow();
                 bytes[left_token]
@@ -198,13 +205,14 @@ impl IncrementalBPE {
                     .collect::<Vec<_>>()
             };
             token_bytes.borrow_mut().push(merged_bytes);
+            // 11. record the rule of merge.
             self.merges.push(Merge {
                 left: left_token,
                 right: right_token,
                 result,
             });
 
-            // Ascending positions preserve left-to-right, non-overlapping merges.
+            // 12. Ascending positions preserve left-to-right, non-overlapping merges.
             for position in positions {
                 if tokens[position] != left_token {
                     continue;
@@ -216,7 +224,7 @@ impl IncrementalBPE {
                 let right = right as usize;
                 let left = previous[position];
                 let after = next[right];
-
+                // 13. remove the pair from the occurrences hashmap
                 if left >= 0 {
                     remove_occurrence(
                         &mut occurrences,
@@ -231,7 +239,7 @@ impl IncrementalBPE {
                         right,
                     );
                 }
-
+                // 14. merge the list nodes
                 tokens[position] = result;
                 next[position] = after;
                 previous[right] = -2;
@@ -239,7 +247,7 @@ impl IncrementalBPE {
                 if after >= 0 {
                     previous[after as usize] = position as isize;
                 }
-
+                // 15. add the new pair to the occurrences hashmap
                 if left >= 0 {
                     add_occurrence(
                         &mut occurrences,
@@ -256,9 +264,10 @@ impl IncrementalBPE {
                         position,
                     );
                 }
+                // 16. update the number of tokens after merging
                 final_tokens -= 1;
             }
-
+            // 17. emit progress event
             on_progress(
                 self,
                 MergeProgress {
